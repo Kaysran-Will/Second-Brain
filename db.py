@@ -63,6 +63,8 @@ def initialise_table():
     """
     )
     con.commit()
+    with con:
+        _sync_all_references(con)
     con.close()
 
 from contextlib import closing
@@ -82,18 +84,35 @@ def extract_wikilinks(content):
     return ids
 
 
-def _sync_note_references(con, note_id, content):
-    con.execute("DELETE FROM note_references WHERE referenced_from = ?", (note_id,))
-    for target_id in extract_wikilinks(content):
-        if target_id == note_id:
-            continue
-        row = con.execute("SELECT id FROM notes WHERE id = ?", (target_id,)).fetchone()
-        if row is None:
-            continue
-        con.execute(
-            "INSERT OR IGNORE INTO note_references(referenced_from, referenced_to) VALUES (?, ?)",
-            (note_id, target_id),
-        )
+def _sync_all_references(con):
+    con.execute("DELETE FROM note_references")
+    notes = con.execute("SELECT id, content FROM notes").fetchall()
+    existing_ids = {row["id"] for row in notes}
+
+    edges = set()
+    # Explicit [[id]] wikilinks (directed: note_id -> target_id)
+    for row in notes:
+        note_id = row["id"]
+        for target_id in extract_wikilinks(row["content"]):
+            if target_id != note_id and target_id in existing_ids:
+                edges.add((note_id, target_id))
+
+    # Shared-tag links (undirected: connect every pair sharing a tag)
+    tag_rows = con.execute(
+        """SELECT nt1.note_id AS a, nt2.note_id AS b
+           FROM note_tags nt1
+           JOIN note_tags nt2
+             ON nt1.tag_id = nt2.tag_id AND nt1.note_id < nt2.note_id"""
+    ).fetchall()
+    for row in tag_rows:
+        a, b = row["a"], row["b"]
+        if (a, b) not in edges and (b, a) not in edges:
+            edges.add((a, b))
+
+    con.executemany(
+        "INSERT OR IGNORE INTO note_references(referenced_from, referenced_to) VALUES (?, ?)",
+        sorted(edges),
+    )
 
 
 def get_note_references(note_id):
@@ -166,7 +185,7 @@ def insert_note(title, content):
                 note_id = cur.lastrowid
             except sqlite3.IntegrityError:
                 return None
-            _sync_note_references(con, note_id, content)
+            _sync_all_references(con)
     return note_id
 
 def insert_tag(tag_name):
@@ -188,10 +207,12 @@ def delete_note(note_id):
     return deleted_id
 def delete_tag(tag_id):
     with closing(get_conn()) as con:
-            with con:
-                cur = con.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
-                if(cur.rowcount==0): return None
-                deleted_id = tag_id
+        with con:
+            cur = con.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+            if cur.rowcount == 0:
+                return None
+            _sync_all_references(con)
+            deleted_id = tag_id
     return deleted_id
 def list_notes(tag=None):
     tags_subquery = """(SELECT GROUP_CONCAT(name, ', ')
@@ -260,15 +281,16 @@ def update_notes(newContent=None, note_id=None, newTitle=None):
             if cur.rowcount == 0:
                 return None
             if newContent is not None:
-                _sync_note_references(con, note_id, newContent)
+                _sync_all_references(con)
     return note_id
 def remove_tag(note_id, tag_id):
     with closing(get_conn()) as con:
-                with con:
-                    cur = con.execute("DELETE FROM note_tags WHERE note_id = ? AND tag_id = ?", (note_id, tag_id))
-                    if(cur.rowcount==0):
-                         return None
-                    deleted_id = (note_id, tag_id)
+        with con:
+            cur = con.execute("DELETE FROM note_tags WHERE note_id = ? AND tag_id = ?", (note_id, tag_id))
+            if cur.rowcount == 0:
+                return None
+            _sync_all_references(con)
+            deleted_id = (note_id, tag_id)
     return deleted_id
 def assign_tag(note_id, tag_name):
     with closing(get_conn()) as con:
@@ -283,6 +305,7 @@ def assign_tag(note_id, tag_name):
                 insert_id = (note_id, tag_id)
             except sqlite3.IntegrityError:
                 return None
+            _sync_all_references(con)
     return insert_id
 def listTags():
     with closing(get_conn()) as con:
